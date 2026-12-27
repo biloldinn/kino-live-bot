@@ -111,6 +111,8 @@ cached_data = {
     "statistika": {"jami_qidiruvlar": 0},
     "majburiy_kanallar": [],
     "kino_kanal": {}, # Shaxsiy / Rasmiy Kino Kanali
+    "promo_posts": [], # Har bir chiqarilgan reklama posti statistikasi
+    "broadcast_logs": [], # Reklama tarqatish statistikasi
     "admin_sessions": {} # Adminlar uchun oxirgi kodlar (session)
 }
 
@@ -155,6 +157,8 @@ async def save_config():
         "majburiy_kanallar": cached_data.get("majburiy_kanallar", []),
         "kino_kanal": cached_data.get("kino_kanal", {}),
         "promo_targets": cached_data.get("promo_targets", []),
+        "promo_posts": cached_data.get("promo_posts", []),
+        "broadcast_logs": cached_data.get("broadcast_logs", []),
         "storage_channel_id": cached_data.get("storage_channel_id", STORAGE_CHANNEL_ID),
         "statistika": cached_data.get("statistika", {}),
         "kinolar": cached_data.get("kinolar", {}),
@@ -330,8 +334,10 @@ async def send_promo_to_default_group(context, kod, custom_caption=""):
     if custom_caption:
         post_text = f"{custom_caption}\n\n" + post_text
 
+    promo_id = f"{int(datetime.now().timestamp())}"
+    watch_link = f"{BOT_URL}?start=pr_{promo_id}_{kod}"
     kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎬 Kinoni ko'rish", url=f"{BOT_URL}?start={kod}")]
+        [InlineKeyboardButton("🎬 Kinoni ko'rish", url=watch_link)]
     ])
     
     target_group = DEFAULT_PROMO_GROUP
@@ -343,6 +349,16 @@ async def send_promo_to_default_group(context, kod, custom_caption=""):
             reply_markup=kb
         )
         logger.info(f"Triller/promo guruhga muvaffaqiyatli tashlandi: {target_group}")
+        cached_data.setdefault("promo_posts", []).append({
+            "id": promo_id,
+            "kod": str(kod),
+            "title": clean_desc,
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "targets": ["Kino live"],
+            "clicks": 0,
+            "clickers": []
+        })
+        await save_config()
         return True, None
     except Exception as e:
         logger.warning(f"Guruhga inline tugma bilan yuborishda xato: {e}")
@@ -499,6 +515,8 @@ async def check_subscription(user_id, bot):
     if not kanallar:
         return True
     for ch in kanallar:
+        if ch.get("type") == "external":
+            continue
         cid = str(ch.get("chat_id", "")).strip()
         if not cid:
             continue
@@ -547,6 +565,50 @@ async def resolve_any_chat(context, message, raw_text=""):
     except Exception as e:
         return None, f"Kanal/Guruh topilmadi: {e}"
 
+def resolve_external_link(raw_text=""):
+    """Instagram, YouTube, TikTok yoki boshqa tashqi havolalarni aniqlaydi (t.me dan tashqari)"""
+    raw = (raw_text or "").strip()
+    if not raw:
+        return None
+    custom_title = ""
+    if "|" in raw:
+        parts = raw.split("|", 1)
+        custom_title = parts[0].strip()
+        raw = parts[1].strip()
+
+    low = raw.lower()
+    if "t.me/" in low or "telegram.me/" in low or "telegram.dog/" in low:
+        return None
+
+    is_url = low.startswith("http://") or low.startswith("https://") or any(
+        dom in low for dom in [
+            "instagram.com", "instagr.am", "youtube.com", "youtu.be",
+            "tiktok.com", "facebook.com", "fb.com", "twitter.com", "x.com", "vk.com"
+        ]
+    )
+    if not is_url:
+        return None
+
+    url = raw if low.startswith(("http://", "https://")) else f"https://{raw}"
+    if not custom_title:
+        if "instagram.com" in low or "instagr.am" in low:
+            custom_title = "📸 Instagram sahifa"
+        elif "youtube.com" in low or "youtu.be" in low:
+            custom_title = "▶️ YouTube kanal"
+        elif "tiktok.com" in low:
+            custom_title = "🎵 TikTok sahifa"
+        elif "facebook.com" in low or "fb.com" in low:
+            custom_title = "📘 Facebook sahifa"
+        else:
+            custom_title = "🌐 Obuna bo'lish"
+
+    return {
+        "chat_id": "",
+        "type": "external",
+        "title": custom_title,
+        "url": url
+    }
+
 async def resolve_channel_info(context, message, raw_text=""):
     """Kanalni forward, @username, link yoki ID orqali aniqlaydi va bot adminligini tekshiradi"""
     chat_target = None
@@ -562,14 +624,6 @@ async def resolve_channel_info(context, message, raw_text=""):
             raw = message.caption.strip()
         
         # Linklarni tozalash
-        if "t.me/" in raw:
-            raw = raw.split("t.me/")[-1].replace("+", "").strip("/")
-            if not raw.startswith("@") and not raw.startswith("-100"):
-                raw = "@" + raw
-        elif not raw.startswith("@") and not raw.startswith("-100") and not raw.isdigit():
-            raw = "@" + raw
-        chat_target = int(raw) if (raw.startswith("-100") or (raw.startswith("-") and raw[1:].isdigit())) else raw
-        raw = raw_text.strip()
         if "t.me/" in raw:
             raw = raw.split("t.me/")[-1].replace("+", "").strip("/")
             if not raw.startswith("@") and not raw.startswith("-100"):
@@ -651,6 +705,19 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Deep link orqali kod
     kod = context.args[0].strip() if context.args else None
     if kod:
+        if kod.startswith("pr_"):
+            parts = kod.split("_", 2)
+            if len(parts) == 3:
+                promo_id, kod = parts[1], parts[2]
+                await load_data()
+                for pp in cached_data.get("promo_posts", []):
+                    if pp.get("id") == promo_id:
+                        pp["clicks"] = pp.get("clicks", 0) + 1
+                        clickers = pp.setdefault("clickers", [])
+                        if str(user.id) not in clickers:
+                            clickers.append(str(user.id))
+                        await save_config()
+                        break
         if kod.startswith("kino_"):
             kod = kod[5:]
         elif kod.startswith("code_"):
@@ -873,6 +940,21 @@ async def send_episode(update: Update, context: ContextTypes.DEFAULT_TYPE, movie
             await status.delete()
         except: pass
         cached_data["statistika"]["jami_qidiruvlar"] = cached_data["statistika"].get("jami_qidiruvlar", 0) + 1
+        # Har bir kino uchun ko'rishlar va ko'rgan odamlar sonini saqlash
+        m_cache = cached_data.setdefault("kinolar", {}).get(str(kod))
+        if m_cache:
+            m_cache["views"] = m_cache.get("views", 0) + 1
+            viewers = m_cache.setdefault("viewers", [])
+            if str(user_id) not in viewers:
+                viewers.append(str(user_id))
+        if movies_col is not None:
+            try:
+                await movies_col.update_one(
+                    {"_id": str(kod)},
+                    {"$inc": {"views": 1}, "$addToSet": {"viewers": str(user_id)}}
+                )
+            except Exception as e:
+                logger.error(f"Kino views yangilashda xato ({kod}): {e}")
         try:
             await users_col.update_one({"_id": str(user_id)}, {"$inc": {"qidiruvlar": 1}})
         except: pass
@@ -911,8 +993,10 @@ async def send_promo_to_channel(context, admin_user, kod, text_or_caption="", ph
             f"👇 Quyidagi tugmani bosing!"
         )
     
+    promo_id = f"{int(datetime.now().timestamp())}"
+    watch_link = f"{BOT_URL}?start=pr_{promo_id}_{kod}"
     kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎬 Kinoni ko'rish", url=f"{BOT_URL}?start={kod}")]
+        [InlineKeyboardButton("🎬 Kinoni ko'rish", url=watch_link)]
     ])
     
     # Barcha ulangan kanal va guruhlar ro'yxatini olamiz
@@ -1032,6 +1116,27 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         elif state == "WAIT_CH_INPUT":
+            global last_config_load
+            ext_data = resolve_external_link(text)
+            if ext_data:
+                cached_data.setdefault("majburiy_kanallar", []).append({
+                    "chat_id": "",
+                    "type": "external",
+                    "url": ext_data["url"],
+                    "name": ext_data["title"]
+                })
+                await save_config()
+                last_config_load = 0
+                await set_state(user.id, None)
+                await update.message.reply_text(
+                    f"✅ <b>{html.escape(ext_data['title'])}</b> majburiy obuna ro'yxatiga qo'shildi!\n"
+                    f"🔗 Havola: {html.escape(ext_data['url'])}\n\n"
+                    f"<i>ℹ️ Instagram va boshqa tashqi havolalarda bot admin bo'lishi shart emas — foydalanuvchilarga obuna tugmasi sifatida ko'rinadi.</i>",
+                    parse_mode="HTML",
+                    reply_markup=admin_keyboard()
+                )
+                return
+
             ch_data, err = await resolve_channel_info(context, update.message, text)
             if err:
                 await update.message.reply_text(f"❌ {err}\n\nIltimos, qayta urinib ko'ring yoki /cancel deb yozing:", parse_mode="HTML")
@@ -1042,7 +1147,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "name": ch_data["title"]
             })
             await save_config()
-            global last_config_load
             last_config_load = 0
             await set_state(user.id, None)
             await update.message.reply_text(
@@ -1919,9 +2023,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif cb == "admin_add_ch":
         await set_state(uid, "WAIT_CH_INPUT")
         await q.message.reply_text(
-            "📢 <b>Majburiy obuna uchun kanal qo'shish:</b>\n\n"
-            "Kanalning <b>@username</b>ini kiriting yoki kanaldan bitta xabarni bu yerga <b>Forward</b> qiling:\n\n"
-            "<i>⚠️ Muhim: @kino_liive_bot kanalda Administrator bo'lishi shart!</i>",
+            "📢 <b>Majburiy obuna uchun kanal yoki havola qo'shish:</b>\n\n"
+            "1️⃣ <b>Telegram kanal:</b> @username kiriting yoki kanaldan xabarni <b>Forward</b> qiling\n"
+            "<i>(⚠️ Telegram kanalda @kino_liive_bot Administrator bo'lishi shart)</i>\n\n"
+            "2️⃣ <b>Instagram / YouTube / TikTok / boshqa link:</b>\n"
+            "Shunchaki havolani yuboring (masalan: <code>https://instagram.com/username</code>)\n"
+            "Yoki tugma nomi bilan: <code>Instagramimiz | https://instagram.com/username</code>\n"
+            "<i>(ℹ️ Tashqi havolalarda bot admin bo'lishi shart emas!)</i>",
             parse_mode="HTML"
         )
 
