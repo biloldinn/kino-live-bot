@@ -523,7 +523,7 @@ async def check_subscription(user_id, bot):
         try:
             target_cid = int(cid) if (cid.startswith("-100") or cid.isdigit() or (cid.startswith("-") and cid[1:].isdigit())) else cid
             member = await bot.get_chat_member(chat_id=target_cid, user_id=user_id)
-            if member.status in ["left", "kicked"]:
+            if member.status in ["left", "kicked"] or (member.status == "restricted" and not getattr(member, "is_member", True)):
                 return False
         except Exception as e:
             logger.warning(f"Obuna tekshirishda xato ({cid}): {e}")
@@ -725,7 +725,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kod = kod.strip()
 
     # Obuna tekshirish (faqat foydalanuvchilar uchun)
-    if user.id not in ADMIN_IDS and cached_data.get("majburiy_kanallar"):
+    if user.id not in ADMIN_IDS:
         ok = await check_subscription(user.id, context.bot)
         if ok is not True:
             if kod:
@@ -1382,15 +1382,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # ----- FOYDALANUVCHI: OBUNA TEKSHIRISH -----
-    if cached_data.get("majburiy_kanallar"):
-        ok = await check_subscription(user.id, context.bot)
-        if ok is not True:
-            await set_state(user.id, "WAIT_SUB", {"kod": text})
-            await update.message.reply_text(
-                "⚠️ Avval quyidagi kanallarga obuna bo'ling!",
-                reply_markup=sub_keyboard()
-            )
-            return
+    ok = await check_subscription(user.id, context.bot)
+    if ok is not True:
+        await set_state(user.id, "WAIT_SUB", {"kod": text})
+        await update.message.reply_text(
+            "⚠️ Avval quyidagi kanallarga obuna bo'ling!",
+            reply_markup=sub_keyboard()
+        )
+        return
 
     await send_movie(update, context, text)
 
@@ -1514,7 +1513,6 @@ async def complete_movie_save(context, admin_chat_id, msg_id, from_chat_id, kod,
         "media_type": media_type or "video"
     }
     await save_movie(kod, movie_data)
-    await broadcast_new_movie(context, kod, desc)
 
 # ============= MEDIA HANDLER (ADMIN KINO YUKLASH) =============
 async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1597,8 +1595,6 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context, user.id, update.message.message_id, update.message.chat_id,
                 s_kod, s_desc, s_part, file_id=f_id, media_type=m_type
             )
-            # Maxsus guruhga (-1001544552911) reklama tashlaymiz
-            await send_promo_to_default_group(context, s_kod)
             
             await status.delete()
             next_part = s_part + 1
@@ -1797,6 +1793,15 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts = cb.split("_")
         kod = parts[2]
         p_num = int(parts[3])
+        if uid not in ADMIN_IDS:
+            ok = await check_subscription(uid, context.bot)
+            if ok is not True:
+                await set_state(uid, "WAIT_SUB", {"kod": kod})
+                await q.message.reply_text(
+                    "⚠️ Kinoni ko'rish uchun avval quyidagi kanallarga obuna bo'ling!",
+                    reply_markup=sub_keyboard()
+                )
+                return
         movie = await get_movie(kod)
         if movie:
             episodes = movie.get("episodes", [])
@@ -1823,7 +1828,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 await q.edit_message_text("✅ Obuna tasdiqlandi! Kino kodini yuboring.")
         else:
-            await q.message.reply_text("❌ Hali barcha kanallarga obuna bo'lmadingiz! Iltimos, yuqoridagi kanallarga a'zo bo'ling.")
+            await q.message.reply_text(
+                "❌ Hali barcha kanallarga obuna bo'lmadingiz! Iltimos, quyidagi kanallarga a'zo bo'ling:",
+                reply_markup=sub_keyboard()
+            )
         return
 
     # Foydalanuvchilar va umumiy tugmalar
